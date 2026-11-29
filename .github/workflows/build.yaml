@@ -253,32 +253,39 @@ jobs:
         merge-multiple: true
         path: executables
 
-    # Every commit since the previous version, credited to its author's GitHub
-    # account, so that GitHub shows each author's avatar under the release
+    # Every first-parent commit since the previous version, credited to its
+    # author's GitHub account, so that GitHub shows each author's avatar under
+    # the release; commits brought in through a merge's second parent stay out
+    # of the notes.
     - name: Write release notes
       shell: mise exec gh jq -- bash --noprofile --norc -eo pipefail {0}
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         NOTES="$RUNNER_TEMP/notes.md"
-        PREVIOUS_TAG=$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_REF_NAME^" 2>/dev/null || true)
+        PREVIOUS_TAG=$(git describe --tags --abbrev=0 --first-parent --match 'v*' "$GITHUB_REF_NAME^" 2>/dev/null || true)
         if [ -z "$PREVIOUS_TAG" ]; then
           echo "First versioned release." > "$NOTES"
           exit 0
         fi
-        COMPARE="$RUNNER_TEMP/compare.json"
-        gh api "repos/$GITHUB_REPOSITORY/compare/$PREVIOUS_TAG...$GITHUB_REF_NAME" > "$COMPARE"
+        FIRST_PARENT="$RUNNER_TEMP/first-parent.json"
+        git rev-list --first-parent --no-merges "$PREVIOUS_TAG..$GITHUB_REF_NAME" \
+          | jq -R -s 'split("\n") | map(select(length > 0))' > "$FIRST_PARENT"
+        COMMITS="$RUNNER_TEMP/commits.json"
+        gh api "repos/$GITHUB_REPOSITORY/compare/$PREVIOUS_TAG...$GITHUB_REF_NAME" \
+          | jq --slurpfile keep "$FIRST_PARENT" \
+              '[.commits[] | select(.sha as $sha | $keep[0] | index($sha) != null)]' > "$COMMITS"
         KNOWN_EMAILS=$(git log --format=%ae "$PREVIOUS_TAG" | sort -u)
-        NEW_CONTRIBUTORS=$(jq -r '.commits[] | select((.parents | length) == 1 and .author.login != null)
-            | [.author.login, .commit.author.email, .sha[0:7], .html_url] | @tsv' "$COMPARE" \
+        NEW_CONTRIBUTORS=$(jq -r '.[] | select(.author.login != null)
+            | [.author.login, .commit.author.email, .sha[0:7], .html_url] | @tsv' "$COMMITS" \
           | while IFS=$'\t' read -r LOGIN EMAIL SHA URL; do
               grep -Fxq "$EMAIL" <<< "$KNOWN_EMAILS" || echo "* @$LOGIN made their first contribution in [\`$SHA\`]($URL)"
             done | awk '!seen[$2]++')
         {
           echo "## What's Changed"
           echo
-          jq -r '.commits[] | select((.parents | length) == 1)
-            | "* \(.commit.message | split("\n")[0]) by \(if .author.login then "@" + .author.login else .commit.author.name end) in [`\(.sha[0:7])`](\(.html_url))"' "$COMPARE"
+          jq -r '.[]
+            | "* \(.commit.message | split("\n")[0]) by \(if .author.login then "@" + .author.login else .commit.author.name end) in [`\(.sha[0:7])`](\(.html_url))"' "$COMMITS"
           if [ -n "$NEW_CONTRIBUTORS" ]; then
             echo
             echo "## New Contributors"
