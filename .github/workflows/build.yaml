@@ -21,8 +21,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The AppImages are built in a Rocky Linux 9 container, so that they need
-  # only its glibc 2.34 and run on Rocky 9, RHEL 9 and every newer system. The
+  # The AppImages are built in a Rocky Linux 9.0 container, the first RHEL 9,
+  # named by its digest, with the packages of that release from Rocky's vault,
+  # so that they need only its glibc 2.34 and run on every RHEL 9 and every
+  # newer system: a newer Rocky 9 would pack its own libgcc_s, which calls
+  # _dl_find_object@GLIBC_2.35, which RHEL's glibc has only from 9.7 on. The
   # runner itself fetches the source, the tools and Qt, and the container gets
   # them through mounts at the same paths: aqtinstall's program does not start
   # on Rocky 9, since its Python library needs glibc 2.35 (hypot@GLIBC_2.35).
@@ -39,7 +42,7 @@ jobs:
             arch: linux_gcc_arm64
             folder: gcc_arm64
 
-    name: Build in Rocky Linux 9 on ${{ matrix.os }}
+    name: Build in Rocky Linux 9.0 on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     # Named, bash also stops on a failure inside a pipe
@@ -71,16 +74,20 @@ jobs:
         ARCH: ${{ matrix.arch }}
       run: mise exec -- aqt install-qt "$HOST" desktop "$QT_VERSION" "$ARCH" -O /tmp/qt
 
-    # Rocky Linux gives the compiler, its GCC 11, and binutils, whose strip
-    # goes into the AppImage. patchelf goes in too; for Rocky 9 only EPEL has
-    # it, which epel-release from Rocky's own extras repository turns on. Each
-    # comes at its repository's current build, since EPEL keeps no older one
-    # and a trusted repository's updates are wanted. dnf checks each package
-    # against the signing keys of Rocky and EPEL. CMake and Ninja are mise's, not the ones Qt's
-    # qt-cmake script would pick.
-    - name: Build in Rocky Linux 9
+    # Rocky Linux 9.0 gives the compiler, its GCC 11, and binutils, whose strip
+    # goes into the AppImage, from its vault: the image's own repository files
+    # name the newest release's repositories, so they are pointed at the vault
+    # first, and the step fails when another address stays active. patchelf
+    # goes in too; for Rocky 9 only EPEL has it, which epel-release from
+    # Rocky's own extras repository turns on, and it comes at EPEL's current
+    # build, since EPEL keeps no older one. dnf checks each package against the
+    # signing keys of Rocky and EPEL. CMake and Ninja are mise's, not the ones
+    # Qt's qt-cmake script would pick.
+    - name: Build in Rocky Linux 9.0
       env:
         FOLDER: ${{ matrix.folder }}
+        IMAGE: rockylinux/rockylinux:9.0@sha256:ae6a9dde882e4234324850d6fadf15c6a9cfc8a064052fd87530efe0f775dea2
+        VAULT: '9.0'
       run: |
         CMAKE=$(mise which cmake)
         NINJA=$(mise which ninja)
@@ -89,11 +96,20 @@ jobs:
         options=(--rm -i
           -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE"
           -v /tmp/qt:/tmp/qt:ro -v "$CMAKE_DIR:$CMAKE_DIR:ro" -v "$NINJA_DIR:$NINJA_DIR:ro"
-          -e CMAKE="$CMAKE" -e NINJA="$NINJA" -e QT_PREFIX="/tmp/qt/$QT_VERSION/$FOLDER")
-        # jactionlint ignore=unpinned-images
-        docker run "${options[@]}" rockylinux/rockylinux:9 bash -euo pipefail -s <<'EOF'
+          -e CMAKE="$CMAKE" -e NINJA="$NINJA" -e QT_PREFIX="/tmp/qt/$QT_VERSION/$FOLDER" -e VAULT)
+        docker run "${options[@]}" "$IMAGE" bash -euo pipefail -s <<'EOF'
+        repos=(/etc/yum.repos.d/rocky.repo /etc/yum.repos.d/rocky-extras.repo)
+        sed -i \
+          -e 's|^mirrorlist=|#mirrorlist=|' \
+          -e "s|^#\{0,1\}baseurl=http://dl.rockylinux.org/\$contentdir/\$releasever/|baseurl=https://dl.rockylinux.org/vault/rocky/$VAULT/|" \
+          "${repos[@]}"
+        if grep -h -e '^mirrorlist=' -e '^metalink=' -e '^baseurl=http://' "${repos[@]}"; then
+          echo "An address other than the $VAULT vault is still active"
+          exit 1
+        fi
         dnf install -y epel-release
         dnf install -y gcc-c++ binutils patchelf
+        rpm -q glibc gcc-c++ binutils patchelf
         "$CMAKE" -S . -B build -G Ninja -D "CMAKE_MAKE_PROGRAM=$NINJA" -D CMAKE_BUILD_TYPE=Release -D "CMAKE_PREFIX_PATH=$QT_PREFIX"
         "$CMAKE" --build build --parallel
         EOF
@@ -130,8 +146,10 @@ jobs:
         retention-days: 1
 
   # Proves that the AppImage carries every program it runs: in a bare
-  # container of each system, ubuntu:24.04 with no binutils, file or patchelf,
-  # and rockylinux/rockylinux:9 with no file or patchelf, it starts, then
+  # container of each system's first release, named by its digest, Ubuntu
+  # 24.04's release-day image with no binutils, file or patchelf, and Rocky
+  # Linux 9.0 with no file or patchelf, which takes its packages from its
+  # vault as the build job does, it starts, then
   # deploys a Qt program into an AppImage, strips a helper program and packs
   # it. The sample is linuxdeployqt's own build-tree program, whose Qt Core
   # links the system's GLib. The runner fetches the files, mise and Qt, as in
@@ -146,7 +164,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-22.04-arm]
-        system: [ubuntu-24.04, rockylinux-9]
+        system: [ubuntu-24.04, rockylinux-9.0]
         include:
           - os: ubuntu-22.04
             runner: ubuntu-24.04
@@ -161,9 +179,10 @@ jobs:
             arch: linux_gcc_arm64
             folder: gcc_arm64
           - system: ubuntu-24.04
-            image: ubuntu:24.04
-          - system: rockylinux-9
-            image: rockylinux/rockylinux:9
+            image: ubuntu:noble-20240423@sha256:562456a05a0dbd62a671c1854868862a4687bf979a96d48ae8e766642cd911e8
+          - system: rockylinux-9.0
+            image: rockylinux/rockylinux:9.0@sha256:ae6a9dde882e4234324850d6fadf15c6a9cfc8a064052fd87530efe0f775dea2
+            vault: '9.0'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     # Named, bash also stops on a failure inside a pipe
@@ -214,17 +233,27 @@ jobs:
         APPIMAGE: ${{ matrix.appimage }}
         FOLDER: ${{ matrix.folder }}
         IMAGE: ${{ matrix.image }}
+        VAULT: ${{ matrix.vault }}
       run: |
         chmod +x "executables/$APPIMAGE" sample/linuxdeployqt
         docker run --rm -i \
           -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" -v /tmp/qt:/tmp/qt:ro \
-          -e APPIMAGE="$APPIMAGE" -e APPIMAGE_EXTRACT_AND_RUN=1 -e QMAKE="/tmp/qt/$QT_VERSION/$FOLDER/bin/qmake" \
+          -e APPIMAGE="$APPIMAGE" -e APPIMAGE_EXTRACT_AND_RUN=1 -e QMAKE="/tmp/qt/$QT_VERSION/$FOLDER/bin/qmake" -e VAULT \
           "$IMAGE" bash -euo pipefail -s <<'EOF'
         "executables/$APPIMAGE" -version
         if command -v apt-get > /dev/null; then
           apt-get update -y
           apt-get install -y --no-install-recommends libglib2.0-0t64
         else
+          repos=(/etc/yum.repos.d/rocky.repo /etc/yum.repos.d/rocky-extras.repo)
+          sed -i \
+            -e 's|^mirrorlist=|#mirrorlist=|' \
+            -e "s|^#\{0,1\}baseurl=http://dl.rockylinux.org/\$contentdir/\$releasever/|baseurl=https://dl.rockylinux.org/vault/rocky/$VAULT/|" \
+            "${repos[@]}"
+          if grep -h -e '^mirrorlist=' -e '^metalink=' -e '^baseurl=http://' "${repos[@]}"; then
+            echo "An address other than the $VAULT vault is still active"
+            exit 1
+          fi
           dnf install -y glib2
         fi
         mkdir -p sample.AppDir/usr/bin
