@@ -161,7 +161,9 @@ void stripAppBinary(const QString& bundlePath);
 QString findAppBinary(const QString& appDirPath);
 QStringList findAppLibraries(const QString& appDirPath);
 bool patchQtCore(const QString& path, const QString& variable, const QString& value);
-void deployCxxRuntime(const QString& appDirPath, const QStringList& binaryPaths);
+void deployCxxRuntime(const QString& appDirPath,
+                      const QStringList& binaryPaths,
+                      const QVersionNumber& maxGlibc);
 QString desktopExecProgram(const QString& desktopFilePath);
 QString shellQuoted(const QString& text);
 int createAppImage(const QString& appBundlePath,

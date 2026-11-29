@@ -2305,8 +2305,19 @@ bool checkAppImagePrerequisites(const QString& appDirPath)
     right one. An older bundled copy would break the system libraries that get
     loaded into the app, such as GPU drivers, when they need the system's newer
     runtime.
+
+    With -max-glibc, a copy that needs a newer glibc than that is left out.
+    checkrt loads a copy only on a system whose own runtime is older, and such
+    a system may have no more than that glibc: the copy could not load there and
+    would stop the app, which the system's own runtime would have run.
 */
-void deployCxxRuntime(const QString& appDirPath, const QStringList& binaryPaths)
+static bool needsGlibcAbove(const QString& path,
+                            const QVersionNumber& limit,
+                            QVersionNumber* need);
+
+void deployCxxRuntime(const QString& appDirPath,
+                      const QStringList& binaryPaths,
+                      const QVersionNumber& maxGlibc)
 {
     struct Runtime
     {
@@ -2351,8 +2362,21 @@ void deployCxxRuntime(const QString& appDirPath, const QStringList& binaryPaths)
         // runtime.
         const QString destinationDirectory = optionalPath + "/" + runtime.directory;
         const QString destinationPath = destinationDirectory + "/" + runtime.fileName;
-        QDir().mkpath(destinationDirectory);
         QFile::remove(destinationPath);
+
+        // Rocky Linux 9's libgcc_s.so.1 is such a copy: it calls
+        // _dl_find_object@GLIBC_2.35, which Red Hat added to the glibc 2.34 of
+        // RHEL 9 and which glibc itself has only from 2.35 on.
+        QVersionNumber need;
+        if (!maxGlibc.isNull() && needsGlibcAbove(sourcePath, maxGlibc, &need)) {
+            LogNormal() << qUtf8Printable(
+                QStringLiteral("Not bundling %1, since it needs glibc %2, above %3, "
+                               "and a system with glibc %3 could not load it")
+                    .arg(sourcePath, need.toString(), maxGlibc.toString()));
+            continue;
+        }
+
+        QDir().mkpath(destinationDirectory);
         if (!QFile::copy(sourcePath, destinationPath)
             || !QFile::setPermissions(destinationPath,
                                       QFile::ReadOwner | QFile::WriteOwner
@@ -2876,6 +2900,20 @@ static bool readGlibcNeeds(const QString& path,
         }
     }
     return true;
+}
+
+/* Tells whether an ELF file needs a glibc above the limit, and gives the
+   highest version it needs. A file that is no such ELF file needs none. */
+static bool needsGlibcAbove(const QString& path,
+                            const QVersionNumber& limit,
+                            QVersionNumber* need)
+{
+    GlibcNeeds needs;
+    if (!readGlibcNeeds(path, limit, &needs) || needs.highest.isNull()) {
+        return false;
+    }
+    *need = needs.highest;
+    return isAboveGlibc(needs.highest, limit);
 }
 
 /* Warns about every ELF file in the AppDir that needs a glibc above

@@ -711,7 +711,8 @@ int main(int argc, char* argv[])
     // -bundle-everything it already sits in the library directory.
     if (bundleCxxRuntime && bundleAllButBlacklistedLibs && !bundleEverything) {
         deployCxxRuntime(appDirPath,
-                         QStringList() << appBinaryPath << additionalExecutables);
+                         QStringList() << appBinaryPath << additionalExecutables,
+                         maxGlibc);
     }
 
     // Everything the deployment puts into the AppDir is in place now.
