@@ -33,15 +33,17 @@ function(deploy TARGET)
     # at its tags 1.9.1 and 20251108 with the project's own build scripts, so
     # each file is built from a commit that can be read, with its build log
     # kept. appimagetool's release 1.9.1-3 no longer asks for the file command,
-    # which it never runs. To move to newer ones, release them in the forks
-    # first, then change the releases and the four checksums here together.
-    set(APPIMAGETOOL_RELEASE 1.9.1-3)
+    # which it never runs, and 1.9.1-4 looks for gpg and sha256sum only when it
+    # signs, which linuxdeployqt never asks it to. To move to newer ones,
+    # release them in the forks first, then change the releases and the four
+    # checksums here together.
+    set(APPIMAGETOOL_RELEASE 1.9.1-4)
     set(APPIMAGE_RUNTIME_RELEASE 20251108-1)
     if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
-        set(APPIMAGETOOL_SHA256 4cfcece932f9eebff6bce8cea50f965b977cc5892420ae8af6802f1155d1026e)
+        set(APPIMAGETOOL_SHA256 186c4130b2771bdabdaee2e7da89200edd9f28aa53223f1b1d671a2a1f174cd1)
         set(APPIMAGE_RUNTIME_SHA256 7afaed97f0ea1c30c68e6beb3a0528db4398fe4e6b4f1a23f2077957277fecdf)
     elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
-        set(APPIMAGETOOL_SHA256 5254f57a74e49f6ae6541201b53130db2d8e980774190aa12217f373eec4f1a6)
+        set(APPIMAGETOOL_SHA256 fe7805370a5932fc6d6c4ab0ed5aaaa23787785ff65ddd3734a0dbbf276bde39)
         set(APPIMAGE_RUNTIME_SHA256 10d582ecc70c2836afee511cfc79ea6e8733ca686cb2258d86b3c4fec1b84b0b)
     else()
         message(FATAL_ERROR "No appimagetool is pinned for ${CMAKE_SYSTEM_PROCESSOR}.")
