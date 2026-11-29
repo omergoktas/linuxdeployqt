@@ -21,6 +21,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The AppImages are built in a Rocky Linux 9 container, so that they need
+  # only its glibc 2.34 and run on Rocky 9, RHEL 9 and every newer system. The
+  # runner itself fetches the source, the tools and Qt, and the container gets
+  # them through mounts at the same paths: aqtinstall's program does not start
+  # on Rocky 9, since its Python library needs glibc 2.35 (hypot@GLIBC_2.35).
   build:
     strategy:
       matrix:
@@ -34,9 +39,13 @@ jobs:
             arch: linux_gcc_arm64
             folder: gcc_arm64
 
-    name: ${{ matrix.os }}
+    name: Build in Rocky Linux 9 on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    # Named, bash also stops on a failure inside a pipe
+    defaults:
+      run:
+        shell: bash
 
     steps:
     - name: Download source codes
@@ -55,15 +64,6 @@ jobs:
         cache: false
         env: false
 
-    # patchelf goes into linuxdeployqt's AppImage, so it stays the one
-    # Ubuntu 22.04 shipped, at that version; apt checks Ubuntu's signature.
-    # The compiler, the system's libraries and binutils, whose strip goes into
-    # the AppImage too, are the runner image's.
-    - name: Install patchelf
-      run: |
-        sudo apt-get update -y
-        sudo apt-get install -y patchelf=0.14.3-1
-
     # aqtinstall checks every archive against the checksum on download.qt.io
     - name: Install Qt
       env:
@@ -71,13 +71,32 @@ jobs:
         ARCH: ${{ matrix.arch }}
       run: mise exec -- aqt install-qt "$HOST" desktop "$QT_VERSION" "$ARCH" -O /tmp/qt
 
-    # CMake is mise's, not the one Qt's qt-cmake script would pick
-    - name: Build
+    # Rocky Linux gives the compiler, its GCC 11, and binutils, whose strip
+    # goes into the AppImage. patchelf goes in too; for Rocky 9 only EPEL has
+    # it, which epel-release from Rocky's own extras repository turns on. Each
+    # comes at its repository's current build, since EPEL keeps no older one
+    # and a trusted repository's updates are wanted. dnf checks each package
+    # against the signing keys of Rocky and EPEL. CMake and Ninja are mise's, not the ones Qt's
+    # qt-cmake script would pick.
+    - name: Build in Rocky Linux 9
       env:
         FOLDER: ${{ matrix.folder }}
       run: |
-        mise exec -- cmake -S . -B build -G Ninja -D CMAKE_BUILD_TYPE=Release -D "CMAKE_PREFIX_PATH=/tmp/qt/$QT_VERSION/$FOLDER"
-        mise exec -- cmake --build build --parallel
+        CMAKE=$(mise which cmake)
+        NINJA=$(mise which ninja)
+        CMAKE_DIR=$(mise where cmake)
+        NINJA_DIR=$(mise where ninja)
+        options=(--rm -i
+          -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE"
+          -v /tmp/qt:/tmp/qt:ro -v "$CMAKE_DIR:$CMAKE_DIR:ro" -v "$NINJA_DIR:$NINJA_DIR:ro"
+          -e CMAKE="$CMAKE" -e NINJA="$NINJA" -e QT_PREFIX="/tmp/qt/$QT_VERSION/$FOLDER")
+        # jactionlint ignore=unpinned-images
+        docker run "${options[@]}" rockylinux/rockylinux:9 bash -euo pipefail -s <<'EOF'
+        dnf install -y epel-release
+        dnf install -y gcc-c++ binutils patchelf
+        "$CMAKE" -S . -B build -G Ninja -D "CMAKE_MAKE_PROGRAM=$NINJA" -D CMAKE_BUILD_TYPE=Release -D "CMAKE_PREFIX_PATH=$QT_PREFIX"
+        "$CMAKE" --build build --parallel
+        EOF
         mkdir executables
         cp build/deploy/*.AppImage executables
 
@@ -111,19 +130,23 @@ jobs:
         retention-days: 1
 
   # Proves that the AppImage carries every program it runs: in a bare
-  # ubuntu:24.04 container, with no binutils, file or patchelf, it starts, then
+  # container of each system, ubuntu:24.04 with no binutils, file or patchelf,
+  # and rockylinux/rockylinux:9 with no file or patchelf, it starts, then
   # deploys a Qt program into an AppImage, strips a helper program and packs
   # it. The sample is linuxdeployqt's own build-tree program, whose Qt Core
-  # links the system's GLib. Once linuxdeployqt has started without anything,
-  # the container gets what the test itself needs, none of which linuxdeployqt
-  # runs: curl and the CA certificates, with which mise-action fetches mise,
-  # and that one library for the sample.
+  # links the system's GLib. The runner fetches the files, mise and Qt, as in
+  # the build job, and the container gets them through mounts. Once
+  # linuxdeployqt has started without anything, the container gets what the
+  # test itself needs, none of which linuxdeployqt runs: that one library for
+  # the sample, which Rocky's image already holds.
   bare:
-    name: Deploy in a bare container on ${{ matrix.runner }}
+    name: Deploy in a bare ${{ matrix.system }} container on ${{ matrix.runner }}
     needs: build
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm]
+        system: [ubuntu-24.04, rockylinux-9]
         include:
           - os: ubuntu-22.04
             runner: ubuntu-24.04
@@ -137,14 +160,12 @@ jobs:
             host: linux_arm64
             arch: linux_gcc_arm64
             folder: gcc_arm64
+          - system: ubuntu-24.04
+            image: ubuntu:24.04
+          - system: rockylinux-9
+            image: rockylinux/rockylinux:9
     runs-on: ${{ matrix.runner }}
-    # ubuntu:24.04's image index of 23 November 2026, which names the image of
-    # each architecture
-    container: ubuntu:24.04@sha256:9c7f200c07e3d4a03e7249d2c16bf66a51120fb876aa2242cf31451412543289
     timeout-minutes: 20
-    env:
-      APPIMAGE: ${{ matrix.appimage }}
-      APPIMAGE_EXTRACT_AND_RUN: '1'
     # Named, bash also stops on a failure inside a pipe
     defaults:
       run:
@@ -168,16 +189,6 @@ jobs:
         name: sample-${{ matrix.os }}
         path: sample
 
-    - name: Start linuxdeployqt with nothing installed
-      run: |
-        chmod +x "executables/$APPIMAGE" sample/linuxdeployqt
-        "executables/$APPIMAGE" -version
-
-    - name: Install what the test needs
-      run: |
-        apt-get update -y
-        apt-get install -y --no-install-recommends curl ca-certificates libglib2.0-0t64
-
     - name: Install the tools
       uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
       with:
@@ -196,11 +207,26 @@ jobs:
     # with $ORIGIN, which it gives the app's own binary before stripping it,
     # so the sample also goes in as a helper with -executable, which is
     # stripped first, with its build-tree run path. The log must show the
-    # strip the AppImage carries, and the helper must come out smaller.
-    - name: Deploy the sample and start its AppImage
+    # strip the AppImage carries, never a system's /usr/bin/strip, which
+    # Rocky's image has, and the helper must come out smaller.
+    - name: Start linuxdeployqt, deploy the sample and start its AppImage
       env:
+        APPIMAGE: ${{ matrix.appimage }}
         FOLDER: ${{ matrix.folder }}
+        IMAGE: ${{ matrix.image }}
       run: |
+        chmod +x "executables/$APPIMAGE" sample/linuxdeployqt
+        docker run --rm -i \
+          -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" -v /tmp/qt:/tmp/qt:ro \
+          -e APPIMAGE="$APPIMAGE" -e APPIMAGE_EXTRACT_AND_RUN=1 -e QMAKE="/tmp/qt/$QT_VERSION/$FOLDER/bin/qmake" \
+          "$IMAGE" bash -euo pipefail -s <<'EOF'
+        "executables/$APPIMAGE" -version
+        if command -v apt-get > /dev/null; then
+          apt-get update -y
+          apt-get install -y --no-install-recommends libglib2.0-0t64
+        else
+          dnf install -y glib2
+        fi
         mkdir -p sample.AppDir/usr/bin
         cp sample/linuxdeployqt sample.AppDir/usr/bin/sample
         cp sample/linuxdeployqt sample.AppDir/usr/bin/helper
@@ -208,15 +234,16 @@ jobs:
         printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=sample' 'Exec=sample' \
           'Icon=sample' 'Terminal=true' 'Categories=Development;' > sample.AppDir/sample.desktop
         "executables/$APPIMAGE" sample.AppDir/usr/bin/sample -executable=sample.AppDir/usr/bin/helper \
-          -qmake="/tmp/qt/$QT_VERSION/$FOLDER/bin/qmake" -no-translations -verbose=3 \
+          -qmake="$QMAKE" -no-translations -verbose=3 \
           -appimage -appimage-output=sample.AppImage 2>&1 | tee deploy.log
-        grep -E 'Using strip: ".*/usr/bin/strip"' deploy.log
+        grep -E 'Using strip: ".+/usr/bin/strip"' deploy.log
         if grep -F 'Error stripping' deploy.log; then exit 1; fi
         before=$(stat -c %s sample/linuxdeployqt)
         after=$(stat -c %s sample.AppDir/usr/bin/helper)
         echo "helper: $before bytes before, $after after"
         test "$after" -lt "$before"
         ./sample.AppImage -version
+        EOF
 
   release:
     name: Release
