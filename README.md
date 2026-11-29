@@ -21,7 +21,7 @@ cmake -S linuxdeployqt -B build -DCMAKE_PREFIX_PATH=/path/to/qt/6.7.3/gcc_64
 cmake --build build --parallel
 ```
 
-The released binaries are built by `.github/workflows/build.yaml` with tools at fixed versions: [mise](https://mise.jdx.dev) installs CMake, Ninja and the standalone program of [this account's fork of aqtinstall](https://github.com/omergoktas/aqtinstall), which installs Qt, as `mise.toml` names them, and checks each download against its checksum in `mise.lock`. The workflow's actions are named by commit, patchelf, which goes into the AppImage, is Ubuntu 22.04's at its version 0.14.3, and so is binutils' strip, which goes in too. To build the same way, run `mise install` in the clone, then the commands above through `mise exec --`.
+The released binaries are built by `.github/workflows/build.yaml` with tools at fixed versions: [mise](https://mise.jdx.dev) installs CMake, Ninja and the standalone program of [this account's fork of aqtinstall](https://github.com/omergoktas/aqtinstall), which installs Qt, as `mise.toml` names them, and checks each download against its checksum in `mise.lock`. The workflow's actions are named by commit. The binaries are built in a `rockylinux/rockylinux:9` container, so they need only Rocky 9's glibc 2.34: the compiler is Rocky's GCC 11, binutils' strip, which goes into the AppImage, is Rocky's, and patchelf, which goes in too, is EPEL 9's at its version 0.15.0. To build the same way, run `mise install` in the clone, then the commands above through `mise exec --`.
 
 ## Usage
 
@@ -54,9 +54,15 @@ export QMAKE=/path/to/qt/6.5.0/gcc_64/bin/qmake
 
 linuxdeployqt carries the tools it packs an AppImage with: [appimagetool](https://github.com/AppImage/appimagetool) 1.9.1, which checks the desktop file with desktop-file-utils 0.29 and, in this account's release 1.9.1-3, no longer asks for the `file` command, which it never runs, and the AppImage project's static [runtime](https://github.com/AppImage/type2-runtime) 20251108, both pinned by checksum in `cmake/Deploy.cmake`. The two files are built from the AppImage project's source at those tags, with its own build scripts, in this account's forks, [appimagetool](https://github.com/omergoktas/appimagetool) and [type2-runtime](https://github.com/omergoktas/type2-runtime), so each is built from a commit that can be read. Nothing is downloaded while it runs. An AppImage made with this runtime needs no FUSE library on the machine it runs on, only the `fusermount3` helper that desktop distributions install; where even that is missing, `APPIMAGE_EXTRACT_AND_RUN=1` runs it unpacked. Set `APPIMAGETOOL_RUNTIME_FILE` to pack with another runtime.
 
-It also carries the programs it runs on the binaries it deploys, patchelf, which reads and sets their run paths, and binutils' strip, so it needs nothing on the machine beyond `ldd`, which every glibc system has: it runs in a bare `ubuntu:24.04` container, as the workflow's `bare` job checks before every release.
+It also carries the programs it runs on the binaries it deploys, patchelf, which reads and sets their run paths, and binutils' strip, so it needs nothing on the machine beyond `ldd`, which every glibc system has: it runs in a bare `ubuntu:24.04` container and in a bare `rockylinux/rockylinux:9` container, as the workflow's `bare` job checks before every release.
 
 `-appimage-only` packs an AppDir as it is. Use it after a run without `-appimage`, when the AppDir is changed between the two, for example by a step that adds files.
+
+## Oldest glibc
+
+An AppImage runs only on systems whose glibc is at least as new as the newest one any of its files needs, and the C library is never bundled. A program built on a machine usually needs that machine's glibc, so linuxdeployqt warns when the machine it runs on has a newer glibc than the bundle should need. That limit is the version given with `-max-glibc=<X.Y>`, and otherwise the glibc that linuxdeployqt itself was built against (2.34 for the pre-built release, which is built on Rocky Linux 9).
+
+With `-max-glibc`, linuxdeployqt also checks the AppDir once it is filled, before it packs the AppImage. It reads the version needs of every ELF file there, the libraries, the plugins and the programs alike, and warns about each file that needs a glibc above X.Y, naming the functions that need it. A last line gives the highest need in the whole AppDir. These are warnings only; the exit code stays the same.
 
 ## Bundled C++ runtime
 
@@ -116,6 +122,9 @@ Options:
                               the deployed libraries too
    -extra-plugins=<list>    : List of extra plugins which should be deployed,
                               separated by comma.
+   -max-glibc=<X.Y>         : Warn about every file in the AppDir that needs a
+                              glibc above X.Y, and when this machine's glibc
+                              is newer than X.Y.
    -no-bundle-cxx-runtime   : Don't bundle libstdc++ and libgcc_s, which
                               -appimage and -bundle-non-qt-libs add for use
                               when newer than the system's.

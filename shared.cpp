@@ -29,19 +29,25 @@
 
 #include "shared.h"
 
+#include <algorithm>
+#include <cstring>
+#include <elf.h>
 #include <iostream>
 
 #include <QCoreApplication>
 #include <QDir>
 #include <QDirIterator>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QLibraryInfo>
+#include <QMap>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QSysInfo>
 
 #if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
 #define QSTRING_SPLIT_BEHAVIOR_NAMESPACE QString
@@ -2505,8 +2511,7 @@ int createAppImage(const QString& appDirPath, const QString& appImageOutputPath)
     process.setProcessChannelMode(QProcess::ForwardedChannels);
     process.start(appImageTool, arguments);
     if (!process.waitForStarted()) {
-        LogError() << "Could not start appimagetool:" << process.errorString()
-                   << "\n";
+        LogError() << "Could not start appimagetool:" << process.errorString() << "\n";
         return EXIT_FAILURE;
     }
     process.waitForFinished(-1);
@@ -2666,4 +2671,298 @@ bool deployTranslations(const QString& sourcePath,
         }
     } // for prefixes.
     return true;
+}
+
+/* What one ELF file needs of glibc: the highest GLIBC_ version it names, and
+   each dynamic symbol that needs a version above the limit, with that
+   version. */
+struct GlibcNeeds
+{
+    QVersionNumber highest;
+    QMap<QByteArray, QVersionNumber> symbolsAbove;
+};
+
+/* Copies a structure out of the mapped file, or gives false when it does not
+   lie wholly inside the file. memcpy also avoids reading a misaligned
+   structure in place. */
+template <typename T>
+static bool readElfStruct(const uchar* data, quint64 size, quint64 offset, T* result)
+{
+    if (offset > size || sizeof(T) > size - offset) {
+        return false;
+    }
+    std::memcpy(result, data + offset, sizeof(T));
+    return true;
+}
+
+/* Gives the string at the given offset of a string table section, or an empty
+   one when the offset or the section lies outside the file. */
+static QByteArray elfString(const uchar* data,
+                            quint64 size,
+                            const Elf64_Shdr& table,
+                            quint64 offset)
+{
+    if (table.sh_offset > size || table.sh_size > size - table.sh_offset
+        || offset >= table.sh_size) {
+        return QByteArray();
+    }
+    const char* start = reinterpret_cast<const char*>(data + table.sh_offset + offset);
+    return QByteArray(start, qsizetype(qstrnlen(start, table.sh_size - offset)));
+}
+
+/* Gives the version of a name such as GLIBC_2.34 or GLIBC_2.2.5, or a null
+   version for any other name, GLIBC_PRIVATE among them. */
+static QVersionNumber glibcVersionOf(const QByteArray& name)
+{
+    static const QRegularExpression pattern(
+        QStringLiteral("^GLIBC_([0-9]+\\.[0-9]+(\\.[0-9]+)?)$"));
+    const QRegularExpressionMatch match = pattern.match(QString::fromLatin1(name));
+    return match.hasMatch() ? QVersionNumber::fromString(match.captured(1))
+                            : QVersionNumber();
+}
+
+/* Tells whether a version is above the limit by its first two numbers alone,
+   so that GLIBC_2.2.5 counts as 2.2. */
+static bool isAboveGlibc(const QVersionNumber& version, const QVersionNumber& limit)
+{
+    return QVersionNumber(version.majorVersion(), version.minorVersion()) > limit;
+}
+
+/* Reads the glibc versions that a 64-bit little-endian ELF file needs, from
+   its own version tables, with no outside program. The version needs section
+   (.gnu.version_r) lists each library the file needs and, under it, the
+   versions it needs of that library, each with an index. The version symbol
+   section (.gnu.version) gives each dynamic symbol (.dynsym) one of those
+   indexes. Gives false for a file that is not such an ELF file. */
+static bool readGlibcNeeds(const QString& path,
+                           const QVersionNumber& limit,
+                           GlibcNeeds* needs)
+{
+    if (QSysInfo::ByteOrder != QSysInfo::LittleEndian) {
+        return false;
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    // The header is read first, so that a large file that is not an ELF file
+    // is never mapped.
+    Elf64_Ehdr header;
+    if (file.read(reinterpret_cast<char*>(&header), sizeof(header)) != sizeof(header)
+        || std::memcmp(header.e_ident, ELFMAG, SELFMAG) != 0
+        || header.e_ident[EI_CLASS] != ELFCLASS64
+        || header.e_ident[EI_DATA] != ELFDATA2LSB) {
+        return false;
+    }
+    if (header.e_shoff == 0 || header.e_shentsize != sizeof(Elf64_Shdr)) {
+        return true;
+    }
+
+    const quint64 size = quint64(file.size());
+    const uchar* data = file.map(0, file.size());
+    if (data == nullptr) {
+        LogDebug() << "Could not map" << path << "to read its glibc needs";
+        return false;
+    }
+
+    // A file with very many sections keeps their count in the first section
+    // header instead.
+    quint64 sectionCount = header.e_shnum;
+    Elf64_Shdr section;
+    if (sectionCount == 0) {
+        if (!readElfStruct(data, size, header.e_shoff, &section)) {
+            return true;
+        }
+        sectionCount = section.sh_size;
+    }
+    QList<Elf64_Shdr> sections;
+    for (quint64 i = 0; i < sectionCount; ++i) {
+        if (!readElfStruct(data,
+                           size,
+                           header.e_shoff + i * sizeof(Elf64_Shdr),
+                           &section)) {
+            return true;
+        }
+        sections.append(section);
+    }
+
+    const auto linked = [&sections](const Elf64_Shdr& from, Elf64_Shdr* to) {
+        if (from.sh_link >= quint64(sections.size())) {
+            return false;
+        }
+        *to = sections.at(from.sh_link);
+        return true;
+    };
+
+    // The glibc version behind each version index the file needs
+    QHash<quint16, QVersionNumber> glibcByIndex;
+    Elf64_Shdr versionSymbols{};
+    bool hasVersionSymbols = false;
+    for (const Elf64_Shdr& current : std::as_const(sections)) {
+        if (current.sh_type == SHT_GNU_versym) {
+            versionSymbols = current;
+            hasVersionSymbols = true;
+        }
+        Elf64_Shdr strings;
+        if (current.sh_type != SHT_GNU_verneed || !linked(current, &strings)) {
+            continue;
+        }
+        const quint64 end = current.sh_offset + current.sh_size;
+        quint64 needOffset = current.sh_offset;
+        Elf64_Verneed need;
+        while (needOffset < end && readElfStruct(data, size, needOffset, &need)) {
+            quint64 auxOffset = needOffset + need.vn_aux;
+            Elf64_Vernaux aux;
+            for (Elf64_Half i = 0; i < need.vn_cnt && auxOffset < end
+                                   && readElfStruct(data, size, auxOffset, &aux);
+                 ++i) {
+                const QVersionNumber version = glibcVersionOf(
+                    elfString(data, size, strings, aux.vna_name));
+                if (!version.isNull()) {
+                    glibcByIndex.insert(aux.vna_other & 0x7fff, version);
+                    if (version > needs->highest) {
+                        needs->highest = version;
+                    }
+                }
+                if (aux.vna_next == 0) {
+                    break;
+                }
+                auxOffset += aux.vna_next;
+            }
+            if (need.vn_next == 0) {
+                break;
+            }
+            needOffset += need.vn_next;
+        }
+    }
+
+    const bool anyAbove = std::any_of(glibcByIndex.cbegin(),
+                                      glibcByIndex.cend(),
+                                      [&limit](const QVersionNumber& version) {
+                                          return isAboveGlibc(version, limit);
+                                      });
+    Elf64_Shdr symbols;
+    Elf64_Shdr symbolNames;
+    if (!anyAbove || !hasVersionSymbols || !linked(versionSymbols, &symbols)
+        || !linked(symbols, &symbolNames)) {
+        return true;
+    }
+
+    // The version symbol section has one index for each dynamic symbol, in
+    // the same order. The top bit only marks a hidden symbol.
+    const quint64 symbolCount = std::min<quint64>(symbols.sh_size / sizeof(Elf64_Sym),
+                                                  versionSymbols.sh_size
+                                                      / sizeof(Elf64_Half));
+    for (quint64 i = 0; i < symbolCount; ++i) {
+        Elf64_Half index;
+        Elf64_Sym symbol;
+        if (!readElfStruct(data,
+                           size,
+                           versionSymbols.sh_offset + i * sizeof(index),
+                           &index)
+            || !readElfStruct(data,
+                              size,
+                              symbols.sh_offset + i * sizeof(Elf64_Sym),
+                              &symbol)) {
+            break;
+        }
+        const QVersionNumber version = glibcByIndex.value(index & 0x7fff);
+        if (version.isNull() || !isAboveGlibc(version, limit)) {
+            continue;
+        }
+        const QByteArray name = elfString(data, size, symbolNames, symbol.st_name);
+        if (!name.isEmpty()) {
+            needs->symbolsAbove.insert(name, version);
+        }
+    }
+    return true;
+}
+
+/* Warns about every ELF file in the AppDir that needs a glibc above
+   maxGlibc, with the functions that need it, and ends with one line about
+   the whole AppDir. The files are found by their content, so a library, a
+   plugin and a program are all checked. Symbolic links are skipped, since the
+   file they point to is checked under its own name. */
+void checkGlibcNeeds(const QString& appDirPath, const QVersionNumber& maxGlibc)
+{
+    const QString limit = maxGlibc.toString();
+    QStringList paths;
+    QDirIterator it(appDirPath,
+                    QDir::Files | QDir::Hidden | QDir::NoSymLinks,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        paths.append(it.next());
+    }
+    paths.sort();
+
+    const QDir appDir(appDirPath);
+    QVersionNumber highest;
+    QString highestFile;
+    int elfFiles = 0;
+    int filesAbove = 0;
+    for (const QString& path : std::as_const(paths)) {
+        GlibcNeeds needs;
+        if (!readGlibcNeeds(path, maxGlibc, &needs)) {
+            continue;
+        }
+        ++elfFiles;
+        if (needs.highest.isNull()) {
+            continue;
+        }
+        const QString relativePath = appDir.relativeFilePath(path);
+        if (needs.highest > highest) {
+            highest = needs.highest;
+            highestFile = relativePath;
+        }
+        if (!isAboveGlibc(needs.highest, maxGlibc)) {
+            continue;
+        }
+        ++filesAbove;
+
+        // The functions that need the newest versions come first.
+        QList<QPair<QVersionNumber, QByteArray>> symbols;
+        for (auto symbol = needs.symbolsAbove.cbegin();
+             symbol != needs.symbolsAbove.cend();
+             ++symbol) {
+            symbols.append({symbol.value(), symbol.key()});
+        }
+        std::sort(symbols.begin(), symbols.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        const int shown = 8;
+        QStringList names;
+        for (int i = 0; i < symbols.size() && i < shown; ++i) {
+            names.append(QString::fromLatin1(symbols.at(i).second) + "@GLIBC_"
+                         + symbols.at(i).first.toString());
+        }
+        QString message = QStringLiteral("%1 needs glibc %2, above %3")
+                              .arg(relativePath, needs.highest.toString(), limit);
+        if (!names.isEmpty()) {
+            message += ", for " + names.join(", ");
+        }
+        if (symbols.size() > shown) {
+            message += QStringLiteral(" and %1 more").arg(symbols.size() - shown);
+        }
+        LogWarning() << qUtf8Printable(message);
+    }
+
+    if (filesAbove > 0) {
+        LogWarning() << qUtf8Printable(
+            QStringLiteral("%1 of %2 ELF files in the AppDir need a glibc above %3; "
+                           "the highest need is glibc %4, in %5")
+                .arg(QString::number(filesAbove),
+                     QString::number(elfFiles),
+                     limit,
+                     highest.toString(),
+                     highestFile));
+    } else if (logLevel >= 1) {
+        const QString needed
+            = highest.isNull() ? QStringLiteral("none of them names a glibc version")
+                               : QStringLiteral("the highest need is glibc %1, in %2")
+                                     .arg(highest.toString(), highestFile);
+        qInfo().noquote() << QStringLiteral(
+                                 "Every one of the %1 ELF files in the AppDir stays at "
+                                 "or below glibc %2; %3")
+                                 .arg(QString::number(elfFiles), limit, needed);
+    }
 }

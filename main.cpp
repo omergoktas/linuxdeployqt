@@ -78,6 +78,7 @@ int main(int argc, char* argv[])
     QStringList qmlDirs;
     QStringList qmlImportPaths;
     QString qmakeExecutable;
+    QVersionNumber maxGlibc;
     extern QStringList extraQtPlugins;
     extern QStringList ignoreGlob;
     extern bool copyCopyrightFiles;
@@ -182,6 +183,21 @@ int main(int argc, char* argv[])
             LogDebug() << "Argument found:" << argument;
             int index = argument.indexOf("=");
             qmakeExecutable = argument.mid(index + 1);
+        } else if (argument.startsWith("-max-glibc=")) {
+            LogDebug() << "Argument found:" << argument;
+            static const QRegularExpression pattern(
+                QStringLiteral("^([0-9]{1,4})\\.([0-9]{1,4})$"));
+            const QString value = QString::fromLocal8Bit(
+                argument.mid(QByteArray("-max-glibc=").size()));
+            const QRegularExpressionMatch match = pattern.match(value);
+            if (!match.hasMatch()) {
+                LogError() << "-max-glibc needs a glibc version of two numbers, such "
+                              "as 2.34, not"
+                           << value << "\n";
+                return EXIT_FAILURE;
+            }
+            maxGlibc = QVersionNumber(match.captured(1).toInt(),
+                                      match.captured(2).toInt());
         } else if (argument == QByteArray("-no-translations")) {
             LogDebug() << "Argument found:" << argument;
             skipTranslations = true;
@@ -215,15 +231,32 @@ int main(int argc, char* argv[])
         }
     }
 
-    // Warn about use of new glibc
-    const char* glcv = gnu_get_libc_version();
-    if (strverscmp(glcv, "2.36") >= 0) {
-        qInfo() << "WARNING: The host system is too new (glibc > 2.35). To ensure "
-                   "compatibility with older systems,";
-        qInfo() << "         please consider running this tool on an older mainstream "
-                   "Linux distribution. This will";
-        qInfo() << "         allow the resulting bundle to work on most Linux "
-                   "distributions, including the older ones.";
+    // A program built on this machine may need this machine's glibc, so warn
+    // when it is newer than the glibc the bundle should run on. That is the
+    // -max-glibc version when given, and otherwise the glibc that linuxdeployqt
+    // itself was built against, which <features.h> names at compile time.
+    const QVersionNumber builtGlibc(__GLIBC__, __GLIBC_MINOR__);
+    const QVersionNumber hostGlibcFull = QVersionNumber::fromString(
+        QString::fromLatin1(gnu_get_libc_version()));
+    const QVersionNumber hostGlibc(hostGlibcFull.majorVersion(),
+                                   hostGlibcFull.minorVersion());
+    const QVersionNumber glibcLimit = maxGlibc.isNull() ? builtGlibc : maxGlibc;
+    if (hostGlibc > glibcLimit && logLevel >= 1) {
+        const QString source = maxGlibc.isNull()
+                                   ? QStringLiteral("the glibc linuxdeployqt was built "
+                                                    "against")
+                                   : QStringLiteral(
+                                         "the version that -max-glibc gives");
+        qInfo().noquote()
+            << QStringLiteral("WARNING: This machine's glibc %1 is newer than %2, %3.")
+                   .arg(hostGlibc.toString(), glibcLimit.toString(), source);
+        qInfo().noquote() << "         Programs built here may need glibc"
+                          << hostGlibc.toString()
+                          << "and then fail to start on older systems.";
+        qInfo() << "         To make a bundle that works on most Linux distributions, "
+                   "older ones included,";
+        qInfo() << "         build the application and run this tool on an older "
+                   "mainstream Linux distribution.";
     }
 
     if (argc < 2 || (firstArgument.startsWith("-"))) {
@@ -259,6 +292,11 @@ int main(int argc, char* argv[])
         qInfo() << "   -extra-plugins=<list>    : List of extra plugins which should "
                    "be deployed,";
         qInfo() << "                              separated by comma.";
+        qInfo() << "   -max-glibc=<X.Y>         : Warn about every file in the AppDir "
+                   "that needs a";
+        qInfo() << "                              glibc above X.Y, and when this "
+                   "machine's glibc";
+        qInfo() << "                              is newer than X.Y.";
         qInfo() << "   -no-bundle-cxx-runtime   : Don't bundle libstdc++ and libgcc_s, "
                    "which";
         qInfo()
@@ -603,8 +641,11 @@ int main(int argc, char* argv[])
     // -appimage-only packs the AppDir as it is. It is for an AppDir that an
     // earlier run of linuxdeployqt has already filled, and that the caller may
     // have changed since.
-    if (appimageOnly)
+    if (appimageOnly) {
+        if (!maxGlibc.isNull())
+            checkGlibcNeeds(appDirPath, maxGlibc);
         return createAppImage(appDirPath, appImageOutputPath);
+    }
 
     // recurse folders for additional executables
     for (const auto& folder : additionalExecutablesDir) {
@@ -672,6 +713,10 @@ int main(int argc, char* argv[])
         deployCxxRuntime(appDirPath,
                          QStringList() << appBinaryPath << additionalExecutables);
     }
+
+    // Everything the deployment puts into the AppDir is in place now.
+    if (!maxGlibc.isNull())
+        checkGlibcNeeds(appDirPath, maxGlibc);
 
     if (appimage) {
         int result = createAppImage(appDirPath, appImageOutputPath);

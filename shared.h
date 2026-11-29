@@ -33,12 +33,25 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <QVersionNumber>
 
 extern int logLevel;
-#define LogError()   if (logLevel < 0) {} else qDebug() << "ERROR:"
-#define LogWarning() if (logLevel < 1) {} else qDebug() << "WARNING:"
-#define LogNormal()  if (logLevel < 2) {} else qDebug() << "INFO:"
-#define LogDebug()   if (logLevel < 3) {} else qDebug() << "DEBUG:"
+#define LogError() \
+    if (logLevel < 0) { \
+    } else \
+        qDebug() << "ERROR:"
+#define LogWarning() \
+    if (logLevel < 1) { \
+    } else \
+        qDebug() << "WARNING:"
+#define LogNormal() \
+    if (logLevel < 2) { \
+    } else \
+        qDebug() << "INFO:"
+#define LogDebug() \
+    if (logLevel < 3) { \
+    } else \
+        qDebug() << "DEBUG:"
 
 extern QString appBinaryPath;
 extern bool runStripEnabled;
@@ -154,6 +167,7 @@ QString shellQuoted(const QString& text);
 int createAppImage(const QString& appBundlePath,
                    const QString& appImageOutputPath = QString());
 bool checkAppImagePrerequisites(const QString& appBundlePath);
+void checkGlibcNeeds(const QString& appDirPath, const QVersionNumber& maxGlibc);
 void findUsedModules(DeploymentInfo& info);
 void deployTranslations(const QString& appDirPath, quint64 usedQtModules);
 bool deployTranslations(const QString& sourcePath,
